@@ -1,0 +1,4 @@
+linux-cachyos-nvidia-open
+nvidia-utils
+nvidia-settings
+lib32-nvidia-utils

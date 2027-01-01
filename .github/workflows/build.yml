@@ -1,0 +1,31 @@
+name: Build offline ISO
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare external build space
+        run: |
+          df -h /
+          df -h /mnt
+          sudo mkdir -p /mnt/offline-cachy-build
+          sudo chown "$(id -u):$(id -g)" /mnt/offline-cachy-build
+      - name: Build and validate offline packages
+        run: |
+          docker run --rm --privileged -v "$PWD:/src" -v /mnt:/mnt -w /src \
+            -e WORK=/mnt/offline-cachy-build archlinux:latest bash -lc \
+            'pacman -Syu --noconfirm --needed git acl archlinux-keyring archiso mkinitcpio-archiso squashfs-tools grub syslinux edk2-shell dosfstools mtools xorriso python && bash build.sh'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-cachyos-iso
+          path: out/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
