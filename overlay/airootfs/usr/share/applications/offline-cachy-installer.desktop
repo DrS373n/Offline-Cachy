@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install CachyOS Offline
+Comment=Install CachyOS using the packages included on this ISO
+Exec=/usr/local/bin/calamares-online.sh
+Icon=system-software-install
+Terminal=false
+Categories=System;
+StartupNotify=true
