@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Offline CachyOS installer. No package manager or boot command can use a mirror."""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+REPO = Path("/offline/repo")
+ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+ROOT_TYPES = {"ext4", "btrfs"}
+EFI = Path("/sys/firmware/efi")
+
+
+class Cancelled(Exception):
+    pass
+
+
+def run(args, **kwargs):
+    return subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+def output(args):
+    return run(args, capture_output=True, text=True).stdout.strip()
+
+
+def ask(message):
+    while True:
+        answer = input(f"{message} [y/N]: ").strip().lower()
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("", "n", "no"):
+            return False
+
+
+def value(message, default="", secret=False):
+    import getpass
+    prompt = f"{message} [{default}]: " if default else f"{message}: "
+    response = getpass.getpass(prompt) if secret else input(prompt)
+    return response or default
+
+
+def menu(title, options):
+    if not options:
+        raise ValueError(f"No choices for {title}")
+    print(f"\n{title}")
+    for i, (name, detail) in enumerate(options, 1):
+        print(f"{i:2}. {name}  {detail}")
+    while True:
+        selected = input("Choose a number (q to cancel): ").strip()
+        if selected.lower() == "q":
+            raise Cancelled()
+        if selected.isdigit() and 1 <= int(selected) <= len(options):
+            return options[int(selected) - 1][0]
+        print("Invalid choice.")
+
+
+def disk_list():
+    data = json.loads(output(["lsblk", "--json", "--paths", "--bytes", "--output",
+                              "NAME,TYPE,FSTYPE,PARTTYPE,PARTUUID,PARTN,SIZE,PKNAME,MOUNTPOINTS,PTTYPE,LABEL,UUID"]))
+    rows = []
+
+    def visit(devices):
+        for device in devices:
+            if device.get("type") == "part":
+                rows.append(device)
+            visit(device.get("children") or [])
+
+    visit(data["blockdevices"])
+    return rows
+
+
+def in_use(device):
+    return any(device.get("mountpoints") or []) or device.get("fstype") == "crypto_LUKS"
+
+
+def is_esp(device):
+    return ((device.get("parttype") or "").lower() == ESP_TYPE and
+            (device.get("fstype") or "").lower() in ("vfat", "fat", "fat32") and
+            not in_use(device))
+
+
+def is_root(device):
+    return (not is_esp(device) and not in_use(device) and
+            (device.get("parttype") or "").lower() not in
+            {"e3c9e316-0b5c-4db8-817d-f92df00215ae", "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+             "de94bba4-06d1-4d40-a16a-bfd50179d6ac"} and
+            (device.get("fstype") or "") in ("", *ROOT_TYPES) and
+            (device.get("size") or 0) >= 40 * 1024 ** 3)
+
+
+def select_partition(rows, predicate, title):
+    options = []
+    for row in rows:
+        if predicate(row):
+            options.append((row["name"], f'{row.get("size", 0) // 1024**3} GiB '
+                            f'{row.get("fstype") or "unformatted"} {row.get("label") or ""} '
+                            f'disk={row.get("pkname") or "?"}'))
+    if not options:
+        raise ValueError(f"No suitable {title} found. Use manual partitioning first.")
+    selected = menu(title, options)
+    return next(row for row in rows if row["name"] == selected)
+
+
+def format_root(root):
+    if not root.get("fstype"):
+        return True
+    return ask(f"FORMAT {root['name']}? All data on this partition will be lost")
+
+
+def require_empty(mount):
+    if any(mount.iterdir()):
+        raise ValueError(f"{mount} is not empty; select formatting explicitly or another root partition.")
+
+
+def check_esp(device):
+    disk = device.get("pkname")
+    if not disk or not Path(disk).is_block_device():
+        raise ValueError("Cannot identify the parent disk for the EFI partition.")
+    if output(["lsblk", "-dnro", "PTTYPE", disk]) != "gpt":
+        raise ValueError("The EFI disk must use GPT.")
+    part = output(["lsblk", "-dnro", "PARTN", device["name"]])
+    if not part.isdigit():
+        raise ValueError("Cannot identify the EFI partition number.")
+    return disk, part
+
+
+def device_path(path):
+    return str(path).replace("/", "\\")
+
+
+def existing_entry(label, loader, disk, part):
+    data = output(["efibootmgr", "-v"])
+    partuuid = output(["lsblk", "-dnro", "PARTUUID", f"{disk}{'p' if disk[-1].isdigit() else ''}{part}"])
+    if not partuuid:
+        raise ValueError("Cannot identify the EFI partition GUID.")
+    for line in data.splitlines():
+        match = re.match(r"Boot([0-9A-Fa-f]{4})\*?\s+(.*)", line)
+        if match and match.group(2).split("\t", 1)[0] == label:
+            fields = match.group(2)
+            if (loader.lower() not in fields.lower() or
+                    partuuid.lower() not in fields.lower()):
+                raise ValueError(f"An EFI entry named {label} exists but points elsewhere; refusing to overwrite.")
+            if re.search(rf"HD\({part},", fields, re.IGNORECASE) is None:
+                raise ValueError(f"An EFI entry named {label} exists on another partition.")
+            return match.group(1)
+    return None
+
+
+def add_efi(disk, part):
+    label = "Offline CachyOS"
+    loader = "\\EFI\\OfflineCachy\\grubx64.efi"
+    existing = existing_entry(label, loader, disk, part)
+    if not existing:
+        run(["efibootmgr", "--create-only", "--disk", disk, "--part", part, "--label", label, "--loader", loader])
+        existing = existing_entry(label, loader, disk, part)
+    if existing is None:
+        raise ValueError("EFI entry was not visible after creation.")
+    order = boot_order(output(["efibootmgr", "-v"]))
+    if existing.upper() not in order:
+        run(["efibootmgr", "--bootorder", ",".join([*order, existing.upper()])])
+    return existing
+
+
+def boot_order(data):
+    for line in data.splitlines():
+        if line.startswith("BootOrder:"):
+            order = line.partition(":")[2].strip()
+            if not order:
+                return []
+            values = order.split(",")
+            if not all(re.fullmatch(r"[0-9A-Fa-f]{4}", item) for item in values):
+                raise ValueError("Cannot safely parse the firmware BootOrder.")
+            return [item.upper() for item in values]
+    return []
+
+
+def mount(source, destination, options=None):
+    destination.mkdir(parents=True, exist_ok=True)
+    args = ["mount"]
+    if options:
+        args.extend(["-o", options])
+    run([*args, source, destination])
+
+
+def launch_partitioner():
+    import pwd
+    try:
+        user = pwd.getpwuid(int(os.environ.get("SUDO_UID", "1000")))
+    except KeyError:
+        raise ValueError("Cannot find the live desktop user to launch KDE Partition Manager.")
+    runtime = Path(f"/run/user/{user.pw_uid}")
+    env = {"XDG_RUNTIME_DIR": str(runtime), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"):
+        if os.environ.get(name):
+            env[name] = os.environ[name]
+    if "WAYLAND_DISPLAY" not in env:
+        sockets = sorted(runtime.glob("wayland-*"))
+        if sockets:
+            env["WAYLAND_DISPLAY"] = sockets[0].name
+    run(["sudo", "-u", f"#{user.pw_uid}", "env", *[f"{k}={v}" for k, v in env.items()],
+         "partitionmanager"])
+
+
+def package_names(filename):
+    return [line.strip() for line in filename.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
+def offline_config(path):
+    path.write_text("[options]\nArchitecture = x86_64\nSigLevel = Never\n"
+                    "[offline]\nServer = file:///offline/repo\n")
+
+
+def future_config(path):
+    text = Path("/etc/pacman.conf").read_text()
+    text = re.sub(r"(?m)^SigLevel\s*=\s*Optional TrustAll\s*$",
+                  "SigLevel = Required DatabaseOptional", text)
+    path.write_text(text)
+
+
+def check_packages():
+    if not (REPO / "offline.db").exists() and not (REPO / "offline.db.tar.gz").exists():
+        raise ValueError("The offline package repository is missing.")
+    if not (REPO / "SHA256SUMS").exists():
+        raise ValueError("The offline package manifest is missing.")
+    run(["sha256sum", "--check", "--quiet", "SHA256SUMS"], cwd=REPO)
+
+
+def setup_system(root, esp, hostname, user, nvidia):
+    chroot = lambda *args: run(["arch-chroot", root, *args])
+    future_config(root / "etc/pacman.conf")
+    os_release = root / "etc/os-release"
+    if os_release.is_symlink():
+        os_release.unlink()
+    os_release.write_text("\n".join(
+        line for line in Path("/etc/os-release").read_text().splitlines()
+        if not line.startswith(("IMAGE_ID=", "IMAGE_VERSION="))) + "\n")
+    shutil.copy2("/etc/cachyos-release", root / "etc/cachyos-release")
+    (root / "etc/hostname").write_text(hostname + "\n")
+    (root / "etc/hosts").write_text("127.0.0.1 localhost\n::1 localhost\n127.0.1.1 "
+                                   f"{hostname}.localdomain {hostname}\n")
+    (root / "etc/locale.conf").write_text("LANG=en_US.UTF-8\n")
+    locale = root / "etc/locale.gen"
+    locale.write_text(re.sub(r"(?m)^#(en_US.UTF-8 UTF-8)$", r"\1", locale.read_text()))
+    chroot("locale-gen")
+    chroot("ln", "-sf", "/usr/share/zoneinfo/UTC", "/etc/localtime")
+    if Path("/dev/rtc").exists():
+        chroot("hwclock", "--systohc")
+    chroot("systemctl", "enable", "NetworkManager", "plasmalogin")
+    chroot("pacman-key", "--populate", "archlinux", "cachyos")
+    chroot("useradd", "-m", "-G", "wheel", "-s", "/bin/bash", user)
+    chroot("passwd", user)
+    print("Set the root password:")
+    chroot("passwd", "root")
+    (root / "etc/sudoers.d/wheel").write_text("%wheel ALL=(ALL:ALL) ALL\n")
+    (root / "etc/sudoers.d/wheel").chmod(0o440)
+    uuid = esp.get("uuid") or output(["blkid", "-s", "UUID", "-o", "value", esp["name"]])
+    if not re.fullmatch(r"[A-Za-z0-9-]+", uuid):
+        raise ValueError("Invalid EFI filesystem UUID.")
+    esp_root = root / "boot/efi"
+    windows = esp_root / "EFI/Microsoft/Boot/bootmgfw.efi"
+    if windows.exists():
+        custom = root / "etc/grub.d/40_custom"
+        custom.write_text(custom.read_text() + "\nmenuentry 'Windows Boot Manager' {\n"
+                          f"    search --no-floppy --fs-uuid --set=root {uuid}\n"
+                          "    chainloader /EFI/Microsoft/Boot/bootmgfw.efi\n}\n")
+    if nvidia:
+        (root / "etc/modprobe.d/nvidia.conf").write_text("options nvidia_drm modeset=1\n")
+    chroot("mkinitcpio", "-P")
+    chroot("grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi",
+           "--bootloader-id=OfflineCachy", "--no-nvram")
+    if not (esp_root / "EFI/OfflineCachy/grubx64.efi").is_file():
+        raise ValueError("GRUB did not install its EFI binary.")
+    chroot("grub-mkconfig", "-o", "/boot/grub/grub.cfg")
+    if not (root / "boot/grub/grub.cfg").is_file():
+        raise ValueError("GRUB did not write its configuration.")
+    with (root / "etc/fstab").open("w") as fstab:
+        run(["genfstab", "-U", root], stdout=fstab)
+
+
+def install(root, esp, formatting, nvidia, hostname, user):
+    if not EFI.exists():
+        raise ValueError("Boot the installation medium in UEFI mode.")
+    if os.geteuid() != 0:
+        raise ValueError("Run as root: sudo offline-cachy-install")
+    if not is_root(root) or not is_esp(esp):
+        raise ValueError("The selected partitions are no longer suitable; re-open the installer.")
+    if root["name"] == esp["name"]:
+        raise ValueError("Root and EFI partitions must differ.")
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", hostname):
+        raise ValueError("Invalid hostname.")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+        raise ValueError("Invalid username.")
+    disk, part = check_esp(esp)
+    if formatting and (root.get("fstype") or "") not in ("", *ROOT_TYPES):
+        raise ValueError("Refusing to format an unsupported root filesystem.")
+    if formatting:
+        fs = root.get("fstype") or "ext4"
+        if fs not in ROOT_TYPES:
+            raise ValueError("Unsupported root filesystem.")
+        if not ask(f"FINAL CONFIRMATION: erase {root['name']} ({fs})"):
+            raise Cancelled()
+    if not ask(f"Install to {root['name']}, reuse EFI {esp['name']} (never format), "
+               f"and add Offline CachyOS to the firmware menu?"):
+        raise Cancelled()
+    check_packages()
+    mountpoint = Path("/mnt/offline-cachy")
+    if mountpoint.is_mount():
+        raise ValueError(f"{mountpoint} is already mounted.")
+    mounted = []
+    try:
+        if formatting:
+            fs = root.get("fstype") or "ext4"
+            run(["mkfs." + fs, "-f" if fs == "btrfs" else "-F", root["name"]])
+        mountpoint.mkdir(parents=True, exist_ok=True)
+        mount(root["name"], mountpoint)
+        mounted.append(mountpoint)
+        if not formatting:
+            require_empty(mountpoint)
+        esp_mount = mountpoint / "boot/efi"
+        mount(esp["name"], esp_mount)
+        mounted.append(esp_mount)
+        if (esp_mount / "EFI/OfflineCachy").exists():
+            raise ValueError("An OfflineCachy EFI directory already exists; refusing to overwrite it.")
+        free = shutil.disk_usage(esp_mount).free
+        if free < 64 * 1024 ** 2:
+            raise ValueError("At least 64 MiB free is required on the existing EFI partition.")
+        with tempfile.NamedTemporaryFile(mode="w", prefix="offline-pacman-", suffix=".conf") as conf:
+            offline_config(Path(conf.name))
+            conf.flush()
+            names = package_names(REPO.parent / "target.txt")
+            if nvidia:
+                names.extend(package_names(REPO.parent / "nvidia.txt"))
+            run(["pacstrap", "-K", "-C", conf.name, mountpoint, *names])
+        setup_system(mountpoint, esp, hostname, user, nvidia)
+        if add_efi(disk, part) is None:
+            raise ValueError("EFI entry was not visible after creation; use the firmware menu to boot from file.")
+        print("\nInstallation complete. Windows boot files were not changed; existing boot order was preserved.")
+        print("Select Offline CachyOS in your firmware boot menu (or boot from EFI file).")
+    finally:
+        for item in reversed(mounted):
+            run(["umount", "-R", item])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--list", action="store_true", help="List partitions without changing anything")
+    args = parser.parse_args()
+    if args.list:
+        print(json.dumps(disk_list(), indent=2))
+        return
+    if not EFI.exists():
+        raise ValueError("Boot the installation medium in UEFI mode. BIOS/MBR Windows is unsupported.")
+    if os.geteuid() != 0:
+        raise ValueError("Run as root: sudo offline-cachy-install")
+    while True:
+        choice = menu("Offline CachyOS", [("install", "Manual partitioning and offline install"),
+                                          ("partition", "Open KDE Partition Manager"),
+                                          ("quit", "Exit")])
+        if choice == "quit":
+            return
+        if choice == "partition":
+            launch_partitioner()
+            continue
+        rows = disk_list()
+        root = select_partition(rows, is_root, "Linux root partition (at least 40 GiB)")
+        esp = select_partition(rows, is_esp, "Existing FAT32 EFI partition (never formatted)")
+        if root["name"] == esp["name"]:
+            raise ValueError("Root and EFI partitions must differ.")
+        formatting = format_root(root)
+        nvidia = menu("Graphics", [("nvidia", "Latest NVIDIA open driver (Turing / RTX 20 and newer)"),
+                                   ("none", "No proprietary NVIDIA driver (Mesa / Intel / AMD)")]) == "nvidia"
+        hostname = value("Hostname", "cachyos")
+        user = value("Username", "cachy")
+        install(root, esp, formatting, nvidia, hostname, user)
+        return
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Cancelled:
+        print("Cancelled; no further changes will be made.")
+    except (ValueError, subprocess.CalledProcessError, OSError) as error:
+        print(f"Offline CachyOS: {error}", file=sys.stderr)
+        sys.exit(1)

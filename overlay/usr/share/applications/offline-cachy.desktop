@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Install Offline CachyOS
+Comment=Install KDE Plasma and gaming tools without an internet connection
+Exec=/usr/local/bin/offline-cachy-launch
+Icon=system-software-install
+Terminal=false
+Type=Application
+Categories=System;Settings;
